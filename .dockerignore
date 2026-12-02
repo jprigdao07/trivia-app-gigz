@@ -1,0 +1,21 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.git/
+.gitignore
+*.log
+uploads/
+.DS_Store
+Thumbs.db
+
+# Exclude local TLS certificates and private keys
+public/cert.pem
+public/key.pem
+socket-bridge/
+
+# Exclude local database dumps and backup files
+*.sql
+*.bak
+package*.before-*.json
+sharp-test.jpg

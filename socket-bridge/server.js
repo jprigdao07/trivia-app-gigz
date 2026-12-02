@@ -314,8 +314,14 @@ if (role === "quiz-server") {
   // =========================================
   socket.on("master:quiz_data", (payload) => {
 
-    console.log("📡 Relaying quiz package to slaves");
+    console.log("========================================");
+    console.log("📥 MASTER QUIZ PACKAGE RECEIVED");
+    console.log("Game ID:", payload?.gameId);
+    console.log("Quiz Version:", payload?.quizVersion);
+    console.log("Has Quiz Data:", !!payload?.quizData);
+    console.log("========================================");
 
+    console.log("📡 Relaying quiz package to slaves");
     socket.broadcast.emit("master:quiz_data", payload);
 
   });

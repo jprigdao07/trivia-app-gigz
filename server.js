@@ -8,13 +8,68 @@ const multer = require("multer");
 const path = require("path");
 const sharp = require('sharp');
 const fs = require('fs');
+const { execFile } = require('child_process');
+const { Storage } = require('@google-cloud/storage');
 const http = require('http');
 const { Server } = require('socket.io');
 const { io: Client } = require("socket.io-client");
 const session = require('express-session');
 const MySQLStore = require('express-mysql-session')(session);
 
+
 const app = express();
+
+
+
+// Enable cross-origin isolation only on the media editing page.
+app.use((req, res, next) => {
+  if (req.path === '/questionstab.html') {
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+  }
+
+  next();
+});
+
+app.use((req, res, next) => {
+  if (req.path === '/quizzes_tab.html') {
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+  }
+
+  next();
+});
+
+// =============================================
+// MySQL Connection Pool
+// =============================================
+
+const dbConnectionOptions = {
+  ...(process.env.DB_SOCKET_PATH
+    ? { socketPath: process.env.DB_SOCKET_PATH }
+    : {
+        host: process.env.DB_HOST || 'localhost',
+        port: Number(process.env.DB_PORT || 3306)
+      }),
+  user: process.env.DB_USER || 'root',
+  password: process.env.DB_PASS || '',
+  database: process.env.DB_NAME || 'trivia_quiz_app',
+  waitForConnections: true,
+  connectionLimit: 10,
+  queueLimit: 0
+};
+
+const db = mysql.createPool(dbConnectionOptions);
+
+db.getConnection()
+  .then(connection => {
+    connection.release();
+    console.log('✅ Connected to MySQL database.');
+  })
+  .catch(err => {
+    console.error('❌ Error connecting to the database:', err);
+    process.exit(1);
+  });
 
 // =============================================
 // Quiz App Authentication Sessions
@@ -26,22 +81,17 @@ if (!process.env.SESSION_SECRET) {
   );
 }
 
-const sessionStore = new MySQLStore({
-  host: process.env.DB_HOST || 'localhost',
-  port: Number(process.env.DB_PORT || 3306),
-  user: process.env.DB_USER || 'root',
-  password: process.env.DB_PASS || '',
-  database: process.env.DB_NAME || 'trivia_quiz_app',
+app.set('trust proxy', 1);
 
+const sessionStore = new MySQLStore({
   schema: {
     tableName: 'quiz_app_sessions'
   },
-
-  createDatabaseTable: true,
+  createDatabaseTable: false,
   clearExpired: true,
   checkExpirationInterval: 15 * 60 * 1000,
   expiration: 8 * 60 * 60 * 1000
-});
+}, db);
 
 app.use(session({
   name: 'quizapp.sid',
@@ -51,7 +101,7 @@ app.use(session({
   saveUninitialized: false,
   cookie: {
     httpOnly: true,
-    secure: false,
+    secure: process.env.NODE_ENV === 'production',
     sameSite: 'lax',
     maxAge: 8 * 60 * 60 * 1000
   }
@@ -139,47 +189,60 @@ const io = new Server(server, {
 });
 
 
+
 // =============================================
-// 🔗 Connect to Controller Server
+// 🔗 Optional Controller Server Connection
 // =============================================
-const controllerSocket = Client("http://192.168.1.77:8080", {
-  transports: ["websocket"],
-  auth: {
-    role: "quiz-server"
-  }
-});
 
-controllerSocket.on("connect", () => {
-  console.log("✅ Connected to Controller Server");
-});
+const controllerUrl = process.env.CONTROLLER_URL;
+let controllerSocket = null;
 
-controllerSocket.on("disconnect", (reason) => {
-  console.log("❌ Disconnected from Controller Server:", reason);
-});
+if (controllerUrl) {
+  controllerSocket = Client(controllerUrl, {
+    transports: ["websocket"],
+    auth: {
+      role: "quiz-server"
+    }
+  });
 
-controllerSocket.on("connect_error", (err) => {
-  console.error("❌ Controller connection error:", err.message);
-});
+  controllerSocket.on("connect", () => {
+    console.log("✅ Connected to Controller Server");
+  });
+
+  controllerSocket.on("disconnect", (reason) => {
+    console.log("❌ Disconnected from Controller Server:", reason);
+  });
+
+  controllerSocket.on("connect_error", (err) => {
+    console.error("❌ Controller connection error:", err.message);
+  });
+} else {
+  console.log("ℹ️ Controller connection disabled (CONTROLLER_URL not configured).");
+}
 
 
 app.set('io', io);
 
-const livereload = require("livereload");
-const connectLivereload = require("connect-livereload");
 
-// Create livereload server watching your frontend files
-const liveReloadServer = livereload.createServer();
-liveReloadServer.watch(path.join(__dirname, 'public'));
+if (process.env.NODE_ENV !== 'production') {
+  const livereload = require("livereload");
+  const connectLivereload = require("connect-livereload");
 
-// Inject the livereload script into served HTML
-app.use(connectLivereload());
+  // Create livereload server watching your frontend files
+  const liveReloadServer = livereload.createServer();
+  liveReloadServer.watch(path.join(__dirname, 'public'));
 
-// Notify browser on changes
-liveReloadServer.server.once("connection", () => {
-  setTimeout(() => {
-    liveReloadServer.refresh("/");
-  }, 100);
-});
+  // Inject the livereload script into served HTML
+  app.use(connectLivereload());
+
+  // Notify browser on changes
+  liveReloadServer.server.once("connection", () => {
+    setTimeout(() => {
+      liveReloadServer.refresh("/");
+    }, 100);
+  });
+}
+
 
 // app.listen(PORT, '0.0.0.0', () => {
 //   console.log(`🚀 Server running on http://localhost:${PORT}`);
@@ -210,6 +273,7 @@ server.listen(PORT, '0.0.0.0', () => {
 //   allowedHeaders: ["Content-Type", "Authorization"]
 // }));
 
+
 app.use((req, res, next) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups'); // relax
   res.setHeader('Cross-Origin-Embedder-Policy', 'unsafe-none'); // allow scripts
@@ -219,9 +283,26 @@ app.use((req, res, next) => {
 app.get('/test-headers', (req, res) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
-  res.send('Headers set');
-});
 
+  res.send(`
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <title>FFmpeg Isolation Test</title>
+    </head>
+    <body>
+      <h2>Browser Isolation Test</h2>
+      <pre id="result"></pre>
+
+      <script>
+        document.getElementById('result').textContent =
+          'SharedArrayBuffer: ' + typeof SharedArrayBuffer + '\\n' +
+          'Cross-origin isolated: ' + window.crossOriginIsolated;
+      </script>
+    </body>
+    </html>
+  `);
+});
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -273,44 +354,226 @@ app.use(cors({
   credentials: true
 }));
 
-
-// MySQL Connection Pool
-const db = mysql.createPool({
-  host: process.env.DB_HOST || 'localhost',
-  user: process.env.DB_USER || 'root',
-  password: process.env.DB_PASS || '',
-  database: process.env.DB_NAME || 'trivia_quiz_app',
-  waitForConnections: true,
-  connectionLimit: 10,
-  queueLimit: 0
-});
-
-db.getConnection()
-  .then(() => console.log('✅ Connected to MySQL database.'))
-  .catch(err => {
-    console.error('❌ Error connecting to the database:', err);
-    process.exit(1);
-  });
-
   // 🔥 Make uploads folder public
-app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+// app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
-// Multer Storage Config
-const storage = multer.diskStorage({
+// // Multer Storage Config
+// const storage = multer.diskStorage({
+//   destination: (req, file, cb) => {
+//     const uploadPath = path.join(__dirname, 'uploads');
+//     if (!fs.existsSync(uploadPath)) {
+//       fs.mkdirSync(uploadPath, { recursive: true });
+//     }
+//     cb(null, uploadPath);
+//   },
+//   filename: (req, file, cb) => {
+//     cb(null, Date.now() + path.extname(file.originalname));
+//   }
+// });
+// const upload = multer({ storage: storage });
+
+// =============================================
+// Upload Storage: Local Development / Google Cloud Storage
+// =============================================
+
+const isProduction = process.env.NODE_ENV === 'production';
+const gcsBucketName = process.env.GCS_BUCKET;
+
+if (isProduction && !gcsBucketName) {
+  throw new Error('GCS_BUCKET must be configured in production.');
+}
+
+const gcsClient = isProduction ? new Storage() : null;
+const gcsBucket = isProduction
+  ? gcsClient.bucket(gcsBucketName)
+  : null;
+
+// Keep local uploads working during development.
+const localUploadStorage = multer.diskStorage({
   destination: (req, file, cb) => {
     const uploadPath = path.join(__dirname, 'uploads');
+
     if (!fs.existsSync(uploadPath)) {
       fs.mkdirSync(uploadPath, { recursive: true });
     }
+
     cb(null, uploadPath);
   },
   filename: (req, file, cb) => {
-    cb(null, Date.now() + path.extname(file.originalname));
+    cb(
+      null,
+      `${Date.now()}-${Math.round(Math.random() * 1e9)}${path.extname(file.originalname)}`
+    );
   }
 });
-const upload = multer({ storage: storage });
+
+// Register temporary file cleanup after the HTTP response finishes.
+const registerGcsTempCleanup = (req, tempPath) => {
+  if (!req._gcsTempFiles) {
+    req._gcsTempFiles = new Set();
+
+    const cleanup = () => {
+      const files = [...req._gcsTempFiles];
+      req._gcsTempFiles.clear();
+
+      files.forEach(filePath => {
+        fs.promises.unlink(filePath).catch(() => {});
+      });
+    };
+
+    req.res?.once('finish', cleanup);
+    req.res?.once('close', cleanup);
+  }
+
+  req._gcsTempFiles.add(tempPath);
+};
+
+// Production Multer storage.
+// Files are temporarily staged in /tmp, then uploaded to the private bucket.
+const gcsUploadStorage = {
+  _handleFile(req, file, cb) {
+    const filename =
+      `${Date.now()}-${Math.round(Math.random() * 1e9)}${path.extname(file.originalname)}`;
+
+    const tempPath = path.join('/tmp', filename);
+    const output = fs.createWriteStream(tempPath);
+
+    file.stream.pipe(output);
+
+    output.on('error', async err => {
+      await fs.promises.unlink(tempPath).catch(() => {});
+      cb(err);
+    });
+
+    output.on('finish', async () => {
+      try {
+        await gcsBucket.upload(tempPath, {
+          destination: `uploads/${filename}`,
+          metadata: {
+            contentType: file.mimetype
+          }
+        });
+
+        registerGcsTempCleanup(req, tempPath);
+
+        cb(null, {
+          destination: 'gcs',
+          filename,
+          path: tempPath,
+          size: output.bytesWritten
+        });
+      } catch (err) {
+        await fs.promises.unlink(tempPath).catch(() => {});
+        cb(err);
+      }
+    });
+  },
+
+  _removeFile(req, file, cb) {
+    Promise.all([
+      gcsBucket.file(`uploads/${file.filename}`)
+        .delete({ ignoreNotFound: true })
+        .catch(() => {}),
+      file.path
+        ? fs.promises.unlink(file.path).catch(() => {})
+        : Promise.resolve()
+    ])
+      .then(() => cb(null))
+      .catch(cb);
+  }
+};
+
+// Select storage based on environment.
+const storage = isProduction
+  ? gcsUploadStorage
+  : localUploadStorage;
+
+const upload = multer({ storage });
+
+// Normalize uploaded file references, including legacy Windows/Linux paths.
+const getUploadFilename = (fileReference) => {
+  return path.basename(
+    String(fileReference || '').replace(/\\/g, '/')
+  );
+};
+
+// Delete an uploaded file from the active storage provider.
+// Accepts both filenames and legacy database paths.
+const deleteUploadedFile = async (fileReference) => {
+  const filename = path.basename(
+    String(fileReference || '').replace(/\\/g, '/')
+  );
+
+  if (!filename || filename === '.' || filename === '..') {
+    return;
+  }
+
+  if (isProduction) {
+    await gcsBucket.file(`uploads/${filename}`).delete({
+      ignoreNotFound: true
+    });
+  } else {
+    const localPath = path.join(__dirname, 'uploads', filename);
+
+    try {
+      await fs.promises.unlink(localPath);
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+  }
+};
+
+// Store a generated file using the active storage provider.
+// In production, the source file can be staged in /tmp.
+const storeGeneratedUpload = async (
+  localPath,
+  filename,
+  contentType = 'application/octet-stream'
+) => {
+  if (isProduction) {
+    await gcsBucket.upload(localPath, {
+      destination: `uploads/${filename}`,
+      metadata: { contentType }
+    });
+  }
+
+  return filename;
+};
 
 
+// Serve uploaded media using the same /uploads/filename URLs.
+if (isProduction) {
+  app.get('/uploads/:filename', (req, res) => {
+    const filename = path.basename(req.params.filename);
+
+    if (!filename || filename !== req.params.filename) {
+      return res.status(400).send('Invalid filename.');
+    }
+
+    const file = gcsBucket.file(`uploads/${filename}`);
+    const stream = file.createReadStream();
+
+    stream.on('error', err => {
+      console.error('GCS media read error:', err);
+
+      if (!res.headersSent) {
+        res.status(err.code === 404 ? 404 : 500).send(
+          err.code === 404 ? 'File not found.' : 'Unable to load media.'
+        );
+      } else {
+        res.destroy(err);
+      }
+    });
+
+    res.type(path.extname(filename));
+    res.set('Cache-Control', 'private, max-age=3600');
+    stream.pipe(res);
+  });
+} else {
+  app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+}
 
 /* =============================================
    Quiz App Authentication API
@@ -419,98 +682,103 @@ app.post('/api/auth/login', async (req, res) => {
 
 
 /* Register a new Quiz App account */
-app.post('/api/auth/register', async (req, res) => {
-  try {
-    const username = String(req.body?.username || '').trim();
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    const password = req.body?.password;
-    const confirmPassword = req.body?.confirmPassword;
+// app.post('/api/auth/register', async (req, res) => {
+//   try {
+//     const username = String(req.body?.username || '').trim();
+//     const email = String(req.body?.email || '').trim().toLowerCase();
+//     const password = req.body?.password;
+//     const confirmPassword = req.body?.confirmPassword;
 
-    // Validate required fields.
-    if (
-      !username ||
-      !email ||
-      typeof password !== 'string' ||
-      typeof confirmPassword !== 'string'
-    ) {
-      return res.status(400).json({
-        message: 'Please complete all required fields.'
-      });
-    }
+//     // Validate required fields.
+//     if (
+//       !username ||
+//       !email ||
+//       typeof password !== 'string' ||
+//       typeof confirmPassword !== 'string'
+//     ) {
+//       return res.status(400).json({
+//         message: 'Please complete all required fields.'
+//       });
+//     }
 
-    if (username.length < 3 || username.length > 100) {
-      return res.status(400).json({
-        message: 'Username must be between 3 and 100 characters.'
-      });
-    }
+//     if (username.length < 3 || username.length > 100) {
+//       return res.status(400).json({
+//         message: 'Username must be between 3 and 100 characters.'
+//       });
+//     }
 
-    if (
-      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
-      email.length > 255
-    ) {
-      return res.status(400).json({
-        message: 'Please enter a valid email address.'
-      });
-    }
+//     if (
+//       !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+//       email.length > 255
+//     ) {
+//       return res.status(400).json({
+//         message: 'Please enter a valid email address.'
+//       });
+//     }
 
-    if (password.length < 8 || password.length > 72) {
-      return res.status(400).json({
-        message: 'Password must be between 8 and 72 characters.'
-      });
-    }
+//     if (password.length < 8 || password.length > 72) {
+//       return res.status(400).json({
+//         message: 'Password must be between 8 and 72 characters.'
+//       });
+//     }
 
-    if (password !== confirmPassword) {
-      return res.status(400).json({
-        message: 'Passwords do not match.'
-      });
-    }
+//     if (password !== confirmPassword) {
+//       return res.status(400).json({
+//         message: 'Passwords do not match.'
+//       });
+//     }
 
-    // Check for an existing username or email.
-    const [existingUsers] = await db.execute(
-      `SELECT id
-       FROM users
-       WHERE username = ? OR email = ?
-       LIMIT 1`,
-      [username, email]
-    );
+//     // Check for an existing username or email.
+//     const [existingUsers] = await db.execute(
+//       `SELECT id
+//        FROM users
+//        WHERE username = ? OR email = ?
+//        LIMIT 1`,
+//       [username, email]
+//     );
 
-    if (existingUsers.length > 0) {
-      return res.status(409).json({
-        message: 'That username or email is already registered.'
-      });
-    }
+//     if (existingUsers.length > 0) {
+//       return res.status(409).json({
+//         message: 'That username or email is already registered.'
+//       });
+//     }
 
-    // Hash the password before saving it.
-    const passwordHash = await bcrypt.hash(password, 12);
+//     // Hash the password before saving it.
+//     const passwordHash = await bcrypt.hash(password, 12);
 
-    // Public registration must never create administrator accounts.
-    await db.execute(
-      `INSERT INTO users
-       (username, email, password_hash, role, is_active)
-       VALUES (?, ?, ?, 'host', 1)`,
-      [username, email, passwordHash]
-    );
+//     // Public registration must never create administrator accounts.
+//     await db.execute(
+//       `INSERT INTO users
+//        (username, email, password_hash, role, is_active)
+//        VALUES (?, ?, ?, 'host', 1)`,
+//       [username, email, passwordHash]
+//     );
 
-    return res.status(201).json({
-      message: 'Account created successfully. You can now sign in.'
-    });
+//     return res.status(201).json({
+//       message: 'Account created successfully. You can now sign in.'
+//     });
 
-  } catch (error) {
-    // Handle duplicate-key conflicts, including simultaneous registrations.
-    if (error.code === 'ER_DUP_ENTRY') {
-      return res.status(409).json({
-        message: 'That username or email is already registered.'
-      });
-    }
+//   } catch (error) {
+//     // Handle duplicate-key conflicts, including simultaneous registrations.
+//     if (error.code === 'ER_DUP_ENTRY') {
+//       return res.status(409).json({
+//         message: 'That username or email is already registered.'
+//       });
+//     }
 
-    console.error('Quiz App registration error:', error.message);
+//     console.error('Quiz App registration error:', error.message);
 
-    return res.status(500).json({
-      message: 'Unable to create your account right now. Please try again.'
-    });
-  }
+//     return res.status(500).json({
+//       message: 'Unable to create your account right now. Please try again.'
+//     });
+//   }
+// });
+/* Public account registration is disabled. */
+app.post('/api/auth/register', (req, res) => {
+  return res.status(403).json({
+    message: 'Public account registration is disabled.'
+  });
 });
-
 
 // Sign out of the Quiz App only.
 app.post('/api/auth/logout', (req, res) => {
@@ -537,6 +805,26 @@ app.post('/api/auth/logout', (req, res) => {
   });
 });
 
+// Cloud-only protection for administrative backend routes
+if (process.env.ENABLE_ADMIN_API_AUTH === 'true') {
+  app.use((req, res, next) => {
+    if (!req.session || !req.session.user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required.'
+      });
+    }
+
+    if (req.session.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Administrator access required.'
+      });
+    }
+
+    next();
+  });
+}
 
 //Dashboard
 app.get("/dashboard-data", async (req, res) => {
@@ -637,15 +925,23 @@ app.get('/questions', async (req, res) => {
     }
 
     const [rows] = await db.query(sql, params);
-    res.json({ success: true, questions: rows });
+
+    const questions = rows.map(row => ({
+      ...row,
+      image_file: row.image_file
+        ? getUploadFilename(row.image_file)
+        : null
+    }));
+
+    res.json({ success: true, questions });
   } catch (error) {
     console.error("❌ Error fetching questions:", error);
     res.status(500).json({ success: false, error: error.message });
   }
 });
 
-// Serve static files from the "uploads" folder
-app.use('/uploads', express.static('uploads'));
+// // Serve static files from the "uploads" folder
+// app.use('/uploads', express.static('uploads'));
 
 // GET images with additional details from questions table
 app.get('/images', async (req, res) => {
@@ -1299,15 +1595,15 @@ app.delete('/delete-image/:id', async (req, res) => {
           return res.status(404).json({ success: false, message: "Image not found!" });
       }
 
-      const imagePath = path.join(__dirname, "uploads", rows[0].image_file);
+      // const imagePath = path.join(__dirname, "uploads", rows[0].image_file);
 
-      // ✅ Delete the image file if it exists
-      if (fs.existsSync(imagePath)) {
-          fs.unlinkSync(imagePath);
-          console.log("🗑️ Image file deleted:", imagePath);
-      } else {
-          console.warn("⚠️ Image file not found, but entry will still be removed from the database.");
-      }
+        // Delete the image from local storage or GCS.
+        try {
+            await deleteUploadedFile(rows[0].image_file);
+            console.log("🗑️ Image file deleted:", rows[0].image_file);
+        } catch (fileError) {
+            console.warn("⚠️ Image file deletion failed:", fileError);
+        }
 
       // ✅ Delete the image from the database
       await db.query("DELETE FROM images WHERE id = ?", [imageId]);
@@ -1560,14 +1856,12 @@ app.delete('/delete-image-song/:id', async (req, res) => {
           return res.status(404).json({ success: false, message: "Image not found!" });
       }
 
-      const imageFileName = path.basename(rows[0].image_file); // Clean file path
-      const imagePath = path.join(__dirname, "uploads", imageFileName);
-
-      if (fs.existsSync(imagePath)) {
-          fs.unlinkSync(imagePath);
-          console.log("🗑️ Image file deleted:", imagePath);
-      } else {
-          console.warn("⚠️ Image file not found, but DB entry will be removed.");
+      // Delete the image from local storage or GCS.
+      try {
+          await deleteUploadedFile(rows[0].image_file);
+          console.log("🗑️ Image file deleted:", rows[0].image_file);
+      } catch (fileError) {
+          console.warn("⚠️ Image file deletion failed:", fileError);
       }
 
       await db.query("DELETE FROM images_music WHERE id = ?", [imageId]);
@@ -1870,7 +2164,8 @@ app.post('/submit-image', upload.single('imageFileMovie'), async (req, res) => {
       return res.status(400).json({ success: false, message: 'No image file uploaded' });
     }
 
-    const imagePath = req.file.path;
+    // const imagePath = req.file.path;
+    const imagePath = req.file.filename;
 
     const [result] = await db.execute(
       'INSERT INTO movie_images (movie_id, image_file_movie) VALUES (?, ?)',
@@ -1886,27 +2181,97 @@ app.post('/submit-image', upload.single('imageFileMovie'), async (req, res) => {
 
 
 // Crop video endpoint
-app.post("/api/crop-video", upload.single("video"), (req, res) => {
-  const { start, end } = req.body;
+// app.post("/api/crop-video", upload.single("video"), (req, res) => {
+//   const { start, end } = req.body;
+//   const inputPath = req.file.path;
+//   const outputPath = path.join("outputs", `${Date.now()}-cropped.mp4`);
+//   const duration = (parseFloat(end) - parseFloat(start)).toFixed(2);
+
+//   const cmd = `ffmpeg -ss ${start} -i ${inputPath} -t ${duration} -c copy ${outputPath}`;
+
+//   exec(cmd, (error) => {
+//     fs.unlinkSync(inputPath); // delete original upload
+
+//     if (error) {
+//       console.error("FFmpeg error:", error);
+//       return res.status(500).send("Video processing failed.");
+//     }
+
+//     res.sendFile(path.resolve(outputPath), () => {
+//       fs.unlinkSync(outputPath); // delete cropped file after sending
+//     });
+//   });
+// });
+
+// Crop video endpoint
+app.post("/api/crop-video", upload.single("video"), async (req, res) => {
+  if (!req.file) {
+    return res.status(400).send("No video file was uploaded.");
+  }
+
   const inputPath = req.file.path;
-  const outputPath = path.join("outputs", `${Date.now()}-cropped.mp4`);
-  const duration = (parseFloat(end) - parseFloat(start)).toFixed(2);
+  const outputPath = path.join(
+    isProduction ? '/tmp' : require('os').tmpdir(),
+    `${Date.now()}-cropped.mp4`
+  );
 
-  const cmd = `ffmpeg -ss ${start} -i ${inputPath} -t ${duration} -c copy ${outputPath}`;
+  const startTime = Number(req.body.start);
+  const endTime = Number(req.body.end);
 
-  exec(cmd, (error) => {
-    fs.unlinkSync(inputPath); // delete original upload
-
-    if (error) {
-      console.error("FFmpeg error:", error);
-      return res.status(500).send("Video processing failed.");
+  try {
+    if (
+      !Number.isFinite(startTime) ||
+      !Number.isFinite(endTime) ||
+      startTime < 0 ||
+      endTime <= startTime
+    ) {
+      return res.status(400).send("Invalid video crop duration.");
     }
 
-    res.sendFile(path.resolve(outputPath), () => {
-      fs.unlinkSync(outputPath); // delete cropped file after sending
+    const duration = (endTime - startTime).toFixed(2);
+
+    await new Promise((resolve, reject) => {
+      execFile(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss', String(startTime),
+          '-i', inputPath,
+          '-t', duration,
+          '-c', 'copy',
+          outputPath
+        ],
+        (error, stdout, stderr) => {
+          if (error) {
+            console.error("FFmpeg error:", stderr || error);
+            reject(error);
+          } else {
+            resolve();
+          }
+        }
+      );
     });
+  } catch (error) {
+    await fs.promises.unlink(outputPath).catch(() => {});
+    console.error("Video processing failed:", error);
+    return res.status(500).send("Video processing failed.");
+  } finally {
+    try {
+      await deleteUploadedFile(req.file.filename);
+    } catch (err) {
+      console.warn("Failed to delete original uploaded video:", err);
+    }
+  }
+
+  res.sendFile(outputPath, (error) => {
+    fs.promises.unlink(outputPath).catch(() => {});
+
+    if (error) {
+      console.error("Failed to send cropped video:", error);
+    }
   });
 });
+
 
 // GET /movies - fetch all movies or a specific one by ID
 app.get('/movies', async (req, res) => {
@@ -1940,11 +2305,11 @@ app.get('/movies', async (req, res) => {
       title: row.movie_title,
       wrong_answers: row.wrong_answers?.split(',') || [],
       tags: row.tags?.split(',') || [],
-      movie_file: row.movie_file,
+      movie_file: getUploadFilename(row.movie_file),
       image: {
         title_right: row.movie_title_right,
         tags_right: row.tags_right?.split(',') || [],
-        file: row.image_file_movie
+        file: getUploadFilename(row.image_file_movie)
       }
     }));
 
@@ -1989,11 +2354,11 @@ app.get('/movies/search', async (req, res) => {
       title: row.movie_title,
       wrong_answers: row.wrong_answers?.split(',') || [],
       tags: row.tags?.split(',') || [],
-      movie_file: row.movie_file,
+      movie_file: getUploadFilename(row.movie_file),
       image: {
         title_right: row.movie_title_right,
         tags_right: row.tags_right?.split(',') || [],
-        file: row.image_file_movie
+        file: getUploadFilename(row.image_file_movie)
       }
     }));
 
@@ -2125,15 +2490,18 @@ app.delete('/delete-movie/:movieId', async (req, res) => {
     );
 
     // 3. Delete image files from the filesystem
+    // 3. Delete associated image files from local storage or GCS
     for (const row of images) {
       if (row.image_file_movie) {
-        const imagePath = path.join(__dirname, 'uploads', row.image_file_movie);
         try {
-          await fs.promises.unlink(imagePath);
+          await deleteUploadedFile(row.image_file_movie);
+          console.log('🗑️ Movie image deleted:', row.image_file_movie);
         } catch (err) {
-          if (err.code !== 'ENOENT') {
-            console.error(`⚠️ Error deleting image file: ${imagePath}`, err);
-          }
+          console.warn(
+            '⚠️ Error deleting movie image:',
+            row.image_file_movie,
+            err
+          );
         }
       }
     }
@@ -2167,15 +2535,18 @@ app.delete('/delete-movie-image/:movieId', async (req, res) => {
     }
 
     // 2. Delete image file from filesystem
+    // 2. Delete image files from local storage or GCS
     for (const row of existing) {
       if (row.image_file_movie) {
-        const imagePath = path.join(__dirname, 'uploads', row.image_file_movie);
         try {
-          await fs.promises.unlink(imagePath);
+          await deleteUploadedFile(row.image_file_movie);
+          console.log('🗑️ Movie image deleted:', row.image_file_movie);
         } catch (err) {
-          if (err.code !== 'ENOENT') {
-            console.error(`⚠️ Error deleting image file: ${imagePath}`, err);
-          }
+          console.warn(
+            '⚠️ Error deleting movie image:',
+            row.image_file_movie,
+            err
+          );
         }
       }
     }
@@ -2235,33 +2606,86 @@ app.post('/submit-wager', uploadWager, async (req, res) => {
     }
 
     // ✅ If both halves exist, merge them into one full image
+    // let combinedFileName = null;
+    // if (imageLeft && imageRight) {
+    //   combinedFileName = `${Date.now()}-full.jpg`;
+    //   const combinedPath = path.join(uploadsDir, combinedFileName);
+
+    //   // Combine the two images side by side
+    //   await sharp({
+    //     create: {
+    //       width: 2000, // Adjust size based on your images
+    //       height: 1000,
+    //       channels: 3,
+    //       background: '#ffffff'
+    //     }
+    //   })
+    //   .composite([
+    //     { input: path.join(uploadsDir, imageLeft.filename), left: 0, top: 0 },
+    //     { input: path.join(uploadsDir, imageRight.filename), left: 1000, top: 0 }
+    //   ])
+    //   .toFile(combinedPath);
+
+    //   // ✅ Insert full image record
+    //   const [fullResult] = await db.execute(
+    //     "INSERT INTO wager_images (file_path, type) VALUES (?, ?)",
+    //     [combinedFileName, 'full']
+    //   );
+    //   fullImageId = fullResult.insertId;
+    // }
+
+    // ✅ If both halves exist, merge them into one full image
     let combinedFileName = null;
+
     if (imageLeft && imageRight) {
       combinedFileName = `${Date.now()}-full.jpg`;
-      const combinedPath = path.join(uploadsDir, combinedFileName);
 
-      // Combine the two images side by side
-      await sharp({
-        create: {
-          width: 2000, // Adjust size based on your images
-          height: 1000,
-          channels: 3,
-          background: '#ffffff'
+      // Use temporary storage in Cloud Run and uploads/ locally.
+      const combinedPath = isProduction
+        ? path.join('/tmp', combinedFileName)
+        : path.join(uploadsDir, combinedFileName);
+
+      try {
+        await sharp({
+          create: {
+            width: 2000,
+            height: 1000,
+            channels: 3,
+            background: '#ffffff'
+          }
+        })
+          .composite([
+            { input: imageLeft.path, left: 0, top: 0 },
+            { input: imageRight.path, left: 1000, top: 0 }
+          ])
+          .jpeg()
+          .toFile(combinedPath);
+
+        // Upload the generated image to GCS in production.
+        await storeGeneratedUpload(
+          combinedPath,
+          combinedFileName,
+          'image/jpeg'
+        );
+
+        // Clean up the generated temporary file in production.
+        if (isProduction) {
+          await fs.promises.unlink(combinedPath).catch(() => {});
         }
-      })
-      .composite([
-        { input: path.join(uploadsDir, imageLeft.filename), left: 0, top: 0 },
-        { input: path.join(uploadsDir, imageRight.filename), left: 1000, top: 0 }
-      ])
-      .toFile(combinedPath);
+      } catch (error) {
+        await fs.promises.unlink(combinedPath).catch(() => {});
+        throw error;
+      }
 
       // ✅ Insert full image record
       const [fullResult] = await db.execute(
         "INSERT INTO wager_images (file_path, type) VALUES (?, ?)",
         [combinedFileName, 'full']
       );
+
       fullImageId = fullResult.insertId;
     }
+
 
     // ✅ Insert wager submission
     const [submissionResult] = await db.execute(
@@ -2386,14 +2810,23 @@ app.patch('/update-wager/:id', uploadWager, async (req, res) => {
       if (currentLeftImageId) {
         const [oldLeftImage] = await db.execute("SELECT file_path FROM wager_images WHERE id = ?", [currentLeftImageId]);
         if (oldLeftImage.length) {
-          const rawLeftFile = oldLeftImage[0].file_path || "";
-          const cleanLeftFile = path.basename(rawLeftFile).replace(/[^\w.\-]/g, "");
-          const oldLeftPath = path.join(__dirname, 'uploads', cleanLeftFile);
+          // const rawLeftFile = oldLeftImage[0].file_path || "";
+          // const cleanLeftFile = path.basename(rawLeftFile).replace(/[^\w.\-]/g, "");
+          // const oldLeftPath = path.join(__dirname, 'uploads', cleanLeftFile);
 
-          console.log("🗑 Deleting old left image:", oldLeftPath);
-          fs.unlink(oldLeftPath, (err) => {
-            if (err) console.warn("⚠️ Failed to delete old left image:", err);
-          });
+          // console.log("🗑 Deleting old left image:", oldLeftPath);
+          // fs.unlink(oldLeftPath, (err) => {
+          //   if (err) console.warn("⚠️ Failed to delete old left image:", err);
+          // });
+          const rawLeftFile = oldLeftImage[0].file_path || "";
+
+          console.log("🗑 Deleting old left image:", rawLeftFile);
+
+          try {
+            await deleteUploadedFile(rawLeftFile);
+          } catch (err) {
+            console.warn("⚠️ Failed to delete old left image:", err);
+          }
         }
       }
       // Insert new left image and get new ID
@@ -2415,13 +2848,14 @@ app.patch('/update-wager/:id', uploadWager, async (req, res) => {
         const [oldRightImage] = await db.execute("SELECT file_path FROM wager_images WHERE id = ?", [currentRightImageId]);
         if (oldRightImage.length) {
           const rawRightFile = oldRightImage[0].file_path || "";
-          const cleanRightFile = path.basename(rawRightFile).replace(/[^\w.\-]/g, "");
-          const oldRightPath = path.join(__dirname, 'uploads', cleanRightFile);
 
-          console.log("🗑 Deleting old right image:", oldRightPath);
-          fs.unlink(oldRightPath, (err) => {
-            if (err) console.warn("⚠️ Failed to delete old right image:", err);
-          });
+          console.log("🗑 Deleting old right image:", rawRightFile);
+
+          try {
+            await deleteUploadedFile(rawRightFile);
+          } catch (err) {
+            console.warn("⚠️ Failed to delete old right image:", err);
+          }
         }
       }
       const [rightResult] = await db.execute(
@@ -2502,15 +2936,19 @@ app.delete('/delete-wager/:id', async (req, res) => {
 
       if (imageRows.length > 0) {
         const rawPath = imageRows[0].file_path || "";
-        const cleanFile = path.basename(rawPath).replace(/[^\w.\-]/g, "");
-        const filePath = path.join(__dirname, 'uploads', cleanFile);
 
-        console.log("🗑 Deleting image file:", filePath);
-        fs.unlink(filePath, (err) => {
-          if (err) console.warn("⚠️ Failed to delete image file:", err);
-        });
+        console.log("🗑 Deleting image file:", rawPath);
 
-        await db.execute(`DELETE FROM wager_images WHERE id = ?`, [imageId]);
+        try {
+          await deleteUploadedFile(rawPath);
+        } catch (err) {
+          console.warn("⚠️ Failed to delete image file:", err);
+        }
+
+        await db.execute(
+          `DELETE FROM wager_images WHERE id = ?`,
+          [imageId]
+        );
       }
     };
 
@@ -2592,7 +3030,9 @@ ORDER BY q.id ASC
         tags: q.tags || '',
         type,
         options: parsedOptions,
-        answerImage: q.answerImage ? `/${q.answerImage}` : null, // ✅ prepend '/' for access
+        answerImage: q.answerImage
+        ? `/uploads/${getUploadFilename(q.answerImage)}`
+        : null,
       };
     });
 
@@ -2697,12 +3137,12 @@ app.get('/api/movie-round', async (req, res) => {
     `);
 
     const questions = movies.map((row) => ({
-      question_text: `/uploads/${row.movie_file}`, // ✅ matches React
+      question_text: `/uploads/${getUploadFilename(row.movie_file)}`,
       type: 'video',
       correct_answer: row.movie_title_right || row.movie_title,
       movie_title: row.movie_title,
       answerImage: row.image_file_movie
-        ? `/uploads/${row.image_file_movie}`
+        ? `/uploads/${getUploadFilename(row.image_file_movie)}`
         : null
     }));
 
@@ -2752,7 +3192,7 @@ app.get('/api/music-round', async (req, res) => {
     `, [roundType]);
 
     const questions = rows.map(row => ({
-      text: `/uploads/${row.uploaded_song}`,
+      text: `/uploads/${getUploadFilename(row.uploaded_song)}`,
       type: 'audio',
       correct_answer: row.song_title_right || row.song_title,
       wrong_name: row.wrong_name || '',
@@ -2762,7 +3202,9 @@ app.get('/api/music-round', async (req, res) => {
       band_name: row.band_name || row.image_band_name || 'Unknown Band',
       featuring: row.featuring || '',
       tags: row.music_tags_right || row.music_tags || '',
-      answerImage: row.answerImage ? `/uploads/${row.answerImage}` : null
+      answerImage: row.answerImage
+      ? `/uploads/${getUploadFilename(row.answerImage)}`
+      : null
     }));
 
     res.json({
@@ -2796,12 +3238,14 @@ app.get('/api/rounds/12', async (req, res) => {
     `);
 
     const questions = rows.map(row => ({
-      text: `/uploads/${row.uploaded_song}`,
+      text: `/uploads/${getUploadFilename(row.uploaded_song)}`,
       type: 'audio',
       correct_answer: row.song_title_right || row.song_title,
       tags: row.music_tags_right || '',
       band_name: row.band_name || row.image_band_name || 'Unknown Band',
-      answerImage: row.answerImage ? `/uploads/${row.answerImage}` : null
+      answerImage: row.answerImage
+      ? `/uploads/${getUploadFilename(row.answerImage)}`
+      : null
     }));
 
     res.json({
@@ -3974,7 +4418,7 @@ app.post("/api/upload-session", async (req, res) => {
         // 📡 NOTIFY CONTROLLER APP — SUCCESS
         // =============================================
 
-        controllerSocket.emit("master:session_uploaded", {
+        controllerSocket?.emit("master:session_uploaded", {
 
             gameId: session.gameId,
 
@@ -4022,7 +4466,7 @@ app.post("/api/upload-session", async (req, res) => {
         // 📡 NOTIFY CONTROLLER APP — REAL FAILURE ONLY
         // =============================================
 
-        controllerSocket.emit(
+        controllerSocket?.emit(
             "master:session_upload_failed",
             {
                 gameId: req.body?.gameId ?? null

@@ -1,0 +1,34 @@
+.gcloudignore
+.git/
+.gitignore
+.env
+.env.*
+node_modules/
+uploads/
+server.js.before-gcs-backup
+*.log
+.DS_Store
+Thumbs.db
+
+# Exclude debugging source maps
+**/*.map
+
+# Exclude historical React JavaScript bundles
+public/build/static/js/main.*.js
+!public/build/static/js/main.d2de094d.js
+
+# Exclude historical React CSS bundles
+public/build/static/css/main.*.css
+!public/build/static/css/main.db42e94b.css
+
+socket-bridge/
+
+# Exclude local TLS certificate and private key
+public/cert.pem
+public/key.pem
+
+# Exclude local database dumps and backup files
+*.sql
+*.bak
+package*.before-*.json
+sharp-test.jpg

@@ -265,6 +265,9 @@ document.addEventListener("DOMContentLoaded", () => {
 </div>  
 </div>
 
+
+<script src="http://192.168.1.77:8080/socket.io/socket.io.js"></script>
+
 <script>
 
 let socket;
@@ -357,11 +360,16 @@ localStorage.setItem(
   window.deviceRole
 );
 
+console.log("🔍 Before Socket.IO initialization");
+
 socket = io("http://192.168.1.77:8080", {
   auth: { role: "quiz", gameId: window.currentGameId },
 });
 
-const clusterSocket = io("http://localhost:5000");
+console.log("🔍 After Socket.IO initialization:", socket);
+console.log("🔍 Socket type:", typeof socket);
+const clusterSocket = io("http://192.168.1.88:5000");
+// const clusterSocket = io("http://localhost:5000");
 
 clusterSocket.on("device-id", ({ id }) => {
 
@@ -1210,6 +1218,7 @@ socket.on("quiz:start_now", ({ gameId }) => {
   }
 });
 
+console.log("🔍 Before session-uploaded listener:", socket);
 // =============================================
 // 📦 SESSION UPLOAD CONFIRMED
 // =============================================
@@ -2793,8 +2802,7 @@ document.addEventListener("fullscreenchange", () => {
 });
 </script>
 
-<script src="http://192.168.1.77:8080/socket.io/socket.io.js"></script>
- <script src="build/static/js/main.d2de094d.js"></script>
+ <script src="build/static/js/main.5909e1db.js"></script>
  <script src="/logout.js"></script>
  
 </body>
